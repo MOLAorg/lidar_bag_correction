@@ -1,0 +1,9 @@
+# Example values, not the calibration of any sensor.
+# A table per ring (needs a uint8 or uint16 "ring" field); rings without a row are left untouched.
+/lidar/points:
+  beam_origin_m: 0.015
+  d_elevation_deg:
+    0: 0.05
+    1: 0.04
+    2: 0.06
+    3: -0.02

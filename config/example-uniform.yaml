@@ -1,0 +1,4 @@
+# Example values, not the calibration of any sensor.
+# One correction for every point of the topic, in degrees, added to the reported elevation.
+/lidar/points:
+  d_elevation_deg: 0.1
