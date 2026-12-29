@@ -13,7 +13,7 @@ from rosbags.typesys import Stores, get_typestore
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from check_copy import expected_xyz  # noqa: E402
-from lidar_correct_bag import Correction, correct_cloud  # noqa: E402
+from lidar_correct_bag import Correction, correct_cloud, corrected_xyz  # noqa: E402
 
 rng = np.random.default_rng(1)
 failures = 0
@@ -24,8 +24,11 @@ for ros1 in (False, True):
     Header, Time, Field, Cloud = (T['std_msgs/msg/Header'], T['builtin_interfaces/msg/Time'], T['sensor_msgs/msg/PointField'], T['sensor_msgs/msg/PointCloud2'])
     for frame in ('', 'a', 'os', 'lid', 'base_link'):
         for ring_type, ring_fmt in ((2, 'u1'), (4, '<u2'), (None, None)):
-            for config in ({'d_elevation_deg': 0.2}, {'d_elevation_deg': {0: 0.1, 3: -0.3, 7: 0.25}, 'beam_origin_m': 0.02}):
-                if ring_type is None and isinstance(config['d_elevation_deg'], dict):
+            for config in ({'d_elevation_deg': 0.2}, {'d_elevation_deg': {0: 0.1, 3: -0.3, 7: 0.25}, 'beam_origin_m': 0.02},
+                           {'d_azimuth_cos_deg': 0.3, 'd_azimuth_sin_deg': -0.2},
+                           {'d_elevation_deg': -0.2, 'd_azimuth_cos_deg': 0.3, 'beam_origin_m': 0.02},
+                           {'d_elevation_deg': {0: 0.1, 3: -0.3, 7: 0.25}, 'd_azimuth_sin_deg': 0.25}):
+                if ring_type is None and isinstance(config.get('d_elevation_deg'), dict):
                     continue
                 height, width = 4, 50
                 # Odd order and padding: intensity (f4) @0, z @5, pad, x @12, ring @17, y @20, t (f8) @24; point 35 bytes; row padding 7.
@@ -66,24 +69,41 @@ for ros1 in (False, True):
                             mask[idx + k] = True
                 ok = bool((a[~mask] == b[~mask]).all()) and len(a) == len(b)
                 # 2. Expected values.
-                value = config['d_elevation_deg']
+                value = config.get('d_elevation_deg', 0.0)
+                turn = [math.radians(config.get(f'd_azimuth_{term}_deg', 0.0)) for term in ('cos', 'sin')]
                 origin = config.get('beam_origin_m', 0.0)
                 p = xyz.reshape(-1, 3).astype(np.float64)
                 d = np.full(len(p), math.radians(value)) if not isinstance(value, dict) else np.array([math.radians(value[r]) if r in value else np.nan for r in pts['ring'].ravel().tolist()])
-                with np.errstate(invalid='ignore'):
+                if any(turn):
+                    d = np.where(np.isfinite(d), d, 0.0)
+                with np.errstate(invalid='ignore', divide='ignore'):
                     rho = np.hypot(np.hypot(p[:, 0], p[:, 1]) - origin, p[:, 2])
                     keep = ~np.isfinite(p).all(axis=1) | (p == 0).all(axis=1) | ~(rho >= 0.01) | ~np.isfinite(d)
-                    ex, ey, ez = expected_xyz(p[:, 0], p[:, 1], p[:, 2], d, origin)
+                    ex, ey, ez = expected_xyz(p[:, 0], p[:, 1], p[:, 2], d, origin, *turn)
                 got = np.stack([new['x'].ravel(), new['y'].ravel(), new['z'].ravel()], axis=1)
                 same_bits = (got.view('<u4') == xyz.reshape(-1, 3).view('<u4')).all(axis=1)
-                ok &= bool(same_bits[keep].all()) and not same_bits[~keep].any() and changed == int((~keep).sum())
+                expected = np.stack([ex, ey, ez], axis=1)
+                still = (expected.astype(np.float32) == xyz.reshape(-1, 3)).all(axis=1)  # correction too small to see
+                ok &= bool(same_bits[keep].all()) and not (same_bits & ~still)[~keep].any() and changed == int((~keep).sum())
                 ok &= bool(keep[:5].all())  # the five planted invalid points
-                err = np.abs(got[~keep] - np.stack([ex, ey, ez], axis=1)[~keep]).max()
+                err = np.abs(got[~keep] - expected[~keep]).max()
                 ok &= err < 5e-6
                 cases += 1
                 if not ok:
                     failures += 1
                     print('FAIL', dict(ros1=ros1, frame=frame, ring=ring_fmt, config=config, err=err, changed=changed, expect=int((~keep).sum())))
+# Signs, on points whose answer is known: d_azimuth_cos turns a point ahead to the left and one behind to the
+# left too; d_azimuth_sin turns a point at the left backwards and one at the right backwards.
+for config, sign in (({'d_azimuth_cos_deg': 1.0}, ((10, 0, 0, 1), (-10, 0, 0, 1), (0, 10, 0, 0), (0, -10, 0, 0))),
+                     ({'d_azimuth_sin_deg': 1.0}, ((10, 0, 0, 0), (-10, 0, 0, 0), (0, 10, -1, 0), (0, -10, -1, 0)))):
+    corr = Correction(config)
+    for x, y, dx, dy in sign:
+        cases += 1
+        nx, ny, _, _ = corrected_xyz(np.array([float(x)]), np.array([float(y)]), np.zeros(1), 0.0, 0.0, corr.azimuth_cos, corr.azimuth_sin)
+        shift = 10 * math.sin(math.radians(1.0))
+        if abs(nx[0] - x - dx * shift) > 0.002 or abs(ny[0] - y - dy * shift) > 0.002:
+            failures += 1
+            print('FAIL sign', config, (x, y), (nx[0], ny[0]))
 # Refusals: big-endian data, float64 coordinates, per-ring table without a ring field.
 store = get_typestore(Stores.ROS2_JAZZY)
 T = store.types
@@ -94,6 +114,7 @@ def cloud(fields, bigendian=False):
     return bytearray(store.serialize_cdr(m, 'sensor_msgs/msg/PointCloud2'))
 xyz32 = [('x', 0, 7), ('y', 4, 7), ('z', 8, 7)]
 for name, buf, config in (('big-endian', cloud(xyz32, True), {'d_elevation_deg': 0.1}), ('float64 xyz', cloud([('x', 0, 8), ('y', 8, 8), ('z', 16, 8)]), {'d_elevation_deg': 0.1}),
+                          ('nothing to correct', cloud(xyz32), {'beam_origin_m': 0.02}), ('unknown key', cloud(xyz32), {'d_elevation_deg': 0.1, 'd_azimuth_deg': 0.1}),
                           ('table without ring', cloud(xyz32), {'d_elevation_deg': {0: 0.1}}), ('float ring', cloud(xyz32 + [('ring', 12, 7)]), {'d_elevation_deg': {0: 0.1}})):
     cases += 1
     try:
