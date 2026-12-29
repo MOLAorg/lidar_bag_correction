@@ -43,12 +43,15 @@ def describe(conn):
     return (conn.topic, conn.msgtype, conn.msgdef.format.name, conn.msgdef.data, conn.digest, tuple(conn.ext))
 
 
-def expected_xyz(x, y, z, d, b):
-    """Rotation by d [rad] of each point in its vertical plane about its beam origin, at radius b (float64)."""
+def expected_xyz(x, y, z, d, b, azimuth_cos=0.0, azimuth_sin=0.0):
+    """Rotation by d [rad] of each point in its vertical plane about its beam origin, at radius b, and then
+    about the vertical axis by azimuth_cos * cos(azimuth) + azimuth_sin * sin(azimuth) [rad] (float64)."""
     rh = np.hypot(x, y)
     qh = rh - b
     scale = (b + qh * np.cos(d) - z * np.sin(d)) / rh
-    return x * scale, y * scale, z * np.cos(d) + qh * np.sin(d)
+    turn = (azimuth_cos * x + azimuth_sin * y) / rh
+    return (scale * (x * np.cos(turn) - y * np.sin(turn)), scale * (x * np.sin(turn) + y * np.cos(turn)),
+            z * np.cos(d) + qh * np.sin(d))
 
 
 def check_cloud(a, b, entry, stats, cdr, raw_a, raw_b):
@@ -78,21 +81,25 @@ def check_cloud(a, b, entry, stats, cdr, raw_a, raw_b):
 
     pa = np.stack([rows_a[:, fields[c].offset:fields[c].offset + 4].copy().view('<f4')[:, 0] for c in 'xyz'], axis=1)
     pb = np.stack([rows_b[:, fields[c].offset:fields[c].offset + 4].copy().view('<f4')[:, 0] for c in 'xyz'], axis=1)
-    value = entry['d_elevation_deg']
+    value = entry.get('d_elevation_deg', 0.0)
+    azimuth_cos = math.radians(float(entry.get('d_azimuth_cos_deg', 0.0)))
+    azimuth_sin = math.radians(float(entry.get('d_azimuth_sin_deg', 0.0)))
     origin = float(entry.get('beam_origin_m', 0.0))
     ring = None
     if 'ring' in fields:
         f = fields['ring']
         ring = rows_a[:, f.offset:f.offset + np.dtype(NUMPY[f.datatype]).itemsize].copy().view(NUMPY[f.datatype])[:, 0].astype(np.int64)
     if isinstance(value, dict):
-        d = np.array([math.radians(value[r]) if r in value else np.nan for r in ring.tolist()])
+        d = np.array([math.radians(float(value[r])) if r in value else np.nan for r in ring.tolist()])
     else:
-        d = np.full(n, math.radians(value))
+        d = np.full(n, math.radians(float(value)))
+    if azimuth_cos or azimuth_sin:  # it applies to all the rings, with or without a row
+        d = np.where(np.isfinite(d), d, 0.0)
     p64 = pa.astype(np.float64)
     with np.errstate(invalid='ignore', divide='ignore'):
         rh = np.hypot(p64[:, 0], p64[:, 1])
         rho = np.hypot(rh - origin, p64[:, 2])
-        ex, ey, ez = expected_xyz(p64[:, 0], p64[:, 1], p64[:, 2], d, origin)
+        ex, ey, ez = expected_xyz(p64[:, 0], p64[:, 1], p64[:, 2], d, origin, azimuth_cos, azimuth_sin)
     nan = ~np.isfinite(p64).all(axis=1)
     zero = (pa == 0).all(axis=1)
     no_row = ~np.isfinite(d)
@@ -109,8 +116,9 @@ def check_cloud(a, b, entry, stats, cdr, raw_a, raw_b):
     stats['points_closer_than_1cm'] += int(near.sum())
     stats['points_on_the_axis_not_compared'] += int(axis.sum())
     stats['untouchable_points_changed'] += int((keep & ~same_bits).sum())
-    stats['moved_points_left_identical'] += int((moved & same_bits).sum())
     exp = np.stack([ex, ey, ez], axis=1)[moved]
+    # An azimuth correction crosses zero twice per turn: there, not moving can be the right answer.
+    stats['moved_points_left_identical'] += int((same_bits[moved] & (exp.astype(np.float32) != pa[moved]).any(axis=1)).sum())
     got = pb[moved]
     if len(exp):
         err = np.abs(got.astype(np.float64) - exp)

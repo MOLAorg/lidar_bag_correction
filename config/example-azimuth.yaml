@@ -1,0 +1,6 @@
+# Example values, not the calibration of any sensor.
+# An elevation offset, and an azimuth error once per turn of the sensor (added to the reported azimuth).
+/lidar/points:
+  d_elevation_deg: 0.1
+  d_azimuth_cos_deg: 0.03
+  d_azimuth_sin_deg: 0.0

@@ -1,14 +1,15 @@
 # lidar_bag_correction
 
 `lidar_correct_bag.py` writes a copy of a recording in which the points of selected
-`sensor_msgs/PointCloud2` topics carry a correction of their elevation angle. Every reader of the
-copy (any odometry or mapping method, any tool) then sees the same corrected points, with no change
-in its code or configuration.
+`sensor_msgs/PointCloud2` topics carry a correction of their elevation angle, of their azimuth, or
+of both. Every reader of the copy (any odometry or mapping method, any tool) then sees the same
+corrected points, with no change in its code or configuration.
 
 A small error in the beam elevations of a spinning LiDAR, a fraction of a degree, makes the ground
 and every horizontal surface look like a shallow cone. Odometry built on such clouds bends against
-gravity at a constant rate per meter traveled. Writing a corrected copy of the recording is the
-simplest way to give every method the same corrected input.
+gravity at a constant rate per meter traveled. An error of the azimuth once per turn of the sensor
+does the same to the heading: a straight street looks like a shallow V. Writing a corrected copy of
+the recording is the simplest way to give every method the same corrected input.
 
 Containers: ROS 1 `.bag`, ROS 2 `.mcap`, ROS 2 `.db3` (sqlite3). The copy has the format of the
 source.
@@ -50,12 +51,14 @@ One entry per topic:
 /lidar/points:
   d_elevation_deg: 0.1            # one value for all points, or
   # d_elevation_deg: {0: 0.012, 1: -0.031, 5: 0.02}   # a table per ring; rings without a row are untouched
+  # d_azimuth_cos_deg: 0.03       # optional, azimuth error once per turn: cosine term
+  # d_azimuth_sin_deg: 0.0        # optional, sine term
   # beam_origin_m: 0.015          # optional, radius of the circle of beam origins
 ```
 
 A table needs a `ring` field of type uint8 or uint16; a cloud without one accepts only the uniform
 value. A topic of the configuration that is not in the bag, or is not a PointCloud2, is an error.
-`config/` holds two examples; their values are not the calibration of any sensor.
+`config/` holds three examples; their values are not the calibration of any sensor.
 
 ## Model and sign convention
 
@@ -70,14 +73,28 @@ p' = o + rho * (cos(e + d) cos a, cos(e + d) sin a, sin(e + d))
 ```
 
 `d` (`d_elevation_deg`) is **added to the reported elevation**: it is the true elevation minus the
-reported one, as in the filter. Range and azimuth do not change. A positive `d` raises far points.
+reported one, as in the filter. Range and azimuth do not change with it. A positive `d` raises far
+points.
+
+The azimuth term is not in the filter. With `az = atan2(y, x)` the reported azimuth of the point (x
+forward, z up, counterclockwise positive), the point and its beam origin turn about the z axis by
+
+```
+d_azimuth_cos_deg * cos(az) + d_azimuth_sin_deg * sin(az)
+```
+
+degrees, **added to the reported azimuth**. A positive cosine term moves the points ahead and those
+behind to the left (+y). It is the same for all the rings, also for those without a row in an
+elevation table, and it must be applied to clouds that are not compensated for the motion yet. At
+least one of the elevation and the azimuth must be given.
 
 The cloud must be in the frame of the sensor, which is the case for the usual driver outputs. The
-other terms of the filter (azimuth, range, range scale, offsets, per-ring azimuth offsets of the
-beam origin) are not implemented.
+other terms of the filter (azimuth by ring, range, range scale, offsets, per-ring azimuth offsets of
+the beam origin) are not implemented.
 
 Points that are never changed, bit for bit: any coordinate NaN or infinite; exactly (0, 0, 0);
-closer than 1 cm to their beam origin (the filter's `min_range`); rings without a row in a table.
+closer than 1 cm to their beam origin (the filter's `min_range`); rings without a row in a table,
+unless there is an azimuth term.
 
 One deliberate difference with the filter: with `beam_origin_m` of 1 cm or more, the filter moves
 the (0, 0, 0) points that mark invalid returns in organized clouds by up to 0.03 mm, enough for them
@@ -109,16 +126,17 @@ to stop being exactly zero. The tool leaves them alone.
 `verify/check_copy.py` checks a copy against its source and shares no code with the tool. It reads
 both with the `rosbags` readers and decoders (and the `mcap` reference library when installed), and
 compares each selected cloud with an independent float64 formula: a rotation of each point in its
-vertical plane about its beam origin, instead of the tool's spherical coordinates. It prints a JSON
-report and exits with status 1 if any check fails.
+vertical plane about its beam origin, and then about the vertical axis for the azimuth term, instead
+of the tool's spherical coordinates. It prints a JSON report and exits with status 1 if any check
+fails.
 
 ```
 verify/check_copy.py --config corr.yaml [--start S] [--duration S] [--every N] [--dump DIR] SOURCE COPY
 ```
 
 `verify/unit_test.py` builds synthetic clouds (both serializations, odd field layouts with padding,
-row padding, uint8 and uint16 rings, per-ring tables with a beam origin, NaN, infinite, zero and
-near points, and the refused cases) and checks the tool against the same formula.
+row padding, uint8 and uint16 rings, per-ring tables with a beam origin, azimuth terms, NaN,
+infinite, zero and near points, and the refused cases) and checks the tool against the same formula.
 
 `verify/filter_compare.py` runs clouds dumped by `check_copy.py --dump` through
 `FilterBeamCorrection` itself, with the mp2p_icp command line tools of a built workspace, and compares

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Writes a copy of a ROS bag in which the points of selected PointCloud2 topics carry an elevation correction.
+"""Writes a copy of a ROS bag in which the points of selected PointCloud2 topics carry an angle correction.
 
 Containers: ROS 1 .bag, ROS 2 .mcap, ROS 2 .db3 (sqlite3); the copy has the format of the source. Everything
 but the x, y, z values of the selected topics is copied at record level, never decoded and encoded again.
-The geometry is the elevation term of mp2p_icp_filters::FilterBeamCorrection. See README.md.
+The elevation is that of mp2p_icp_filters::FilterBeamCorrection; the azimuth, a term once per turn. See README.md.
 
 Usage: lidar_correct_bag.py --config corr.yaml [--start S] [--duration S] [--dry-run] INPUT [OUTPUT]
 """
@@ -36,31 +36,59 @@ FLOAT32 = 7  # sensor_msgs/PointField datatype
 RING_FORMATS = {2: 'u1', 4: '<u2'}  # PointField datatype: uint8, uint16
 
 
+CONFIG_KEYS = {'d_elevation_deg', 'd_azimuth_cos_deg', 'd_azimuth_sin_deg', 'beam_origin_m'}
+
+
+def finite(value):
+    """The number in the configuration, which must not be NaN nor infinite."""
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f'not a finite number in the configuration: {value}')
+    return number
+
+
 class Correction:
-    """What to add to the reported elevation of one topic [rad]: one value, or a table indexed by ring."""
+    """What to add to the reported angles of one topic [rad]. Elevation: one value, or a table indexed by ring.
+    Azimuth: azimuth_cos * cos(azimuth) + azimuth_sin * sin(azimuth), the same for all the rings."""
 
     def __init__(self, entry):
-        value = entry['d_elevation_deg']
-        self.origin = float(entry.get('beam_origin_m', 0.0))
+        unknown = set(entry) - CONFIG_KEYS
+        if unknown:
+            raise ValueError(f'unknown keys in the configuration: {sorted(unknown)}')
+        self.azimuth_cos = math.radians(finite(entry.get('d_azimuth_cos_deg', 0.0)))
+        self.azimuth_sin = math.radians(finite(entry.get('d_azimuth_sin_deg', 0.0)))
+        self.has_azimuth = self.azimuth_cos != 0 or self.azimuth_sin != 0
+        if 'd_elevation_deg' not in entry and not self.has_azimuth:
+            raise ValueError('nothing to correct: give d_elevation_deg, or an azimuth term')
+        value = entry.get('d_elevation_deg', 0.0)
+        self.origin = finite(entry.get('beam_origin_m', 0.0))
         self.uniform = None
         self.table = None
         if isinstance(value, dict):
             # One spare element at the end, left as NaN: it stands for every ring beyond the table.
             self.table = np.full(max(value) + 2, np.nan)
             for ring, deg in value.items():
-                self.table[int(ring)] = math.radians(deg)
+                self.table[int(ring)] = math.radians(finite(deg))
         else:
-            self.uniform = math.radians(float(value))
+            self.uniform = math.radians(finite(value))
 
 
-def corrected_xyz(x, y, z, d_elevation, origin):
-    """The elevation term of FilterBeamCorrection::correctPoint(), same operations in the same order (float64).
+def corrected_xyz(x, y, z, d_elevation, origin, azimuth_cos=0.0, azimuth_sin=0.0):
+    """The elevation term of FilterBeamCorrection::correctPoint(), same operations in the same order (float64),
+    and an error of the azimuth once per turn.
 
     Each point is read as a ray from its beam origin o = origin * (cos th, sin th, 0), th being the encoder
     angle, and replaced by o + rho * dir(elevation + d_elevation, azimuth). Returns x', y', z' and the mask of
     the points that change: not the ones without a table row, not finite, exactly (0, 0, 0), or closer than
-    MIN_RANGE_M to their beam origin."""
-    az = np.arctan2(y, x)
+    MIN_RANGE_M to their beam origin.
+
+    The azimuth term turns the point and its beam origin about the z axis by an angle that depends on the
+    reported azimuth of the point. It applies to all the rings, also to those without a row in the table."""
+    has_azimuth = azimuth_cos != 0 or azimuth_sin != 0
+    if has_azimuth:
+        d_elevation = np.where(np.isfinite(d_elevation), d_elevation, 0.0)
+    reported_az = np.arctan2(y, x)
+    az = reported_az
     for _ in range(4 if origin else 0):  # fixed point for the encoder angle, as in the filter
         az = np.arctan2(y - origin * np.sin(az), x - origin * np.cos(az))
     ox = origin * np.cos(az)
@@ -76,6 +104,11 @@ def corrected_xyz(x, y, z, d_elevation, origin):
     # An invalid return stored as (0, 0, 0) stays as it is. The range test above does not cover it when there
     # is a beam origin, as the point then lies at the origin radius from it (the filter does move such points).
     changed &= (x != 0) | (y != 0) | (z != 0)
+    if has_azimuth:
+        d_azimuth = azimuth_cos * np.cos(reported_az) + azimuth_sin * np.sin(reported_az)
+        a = a + d_azimuth
+        ox = origin * np.cos(az + d_azimuth)
+        oy = origin * np.sin(az + d_azimuth)
     return ox + rho * ce * np.cos(a), oy + rho * ce * np.sin(a), rho * np.sin(e), changed
 
 
@@ -148,7 +181,8 @@ def correct_cloud(buf, start, cdr, corr):
     if corr.table is not None:
         d_elevation = corr.table[np.minimum(points['ring'], len(corr.table) - 1)]
     with np.errstate(invalid='ignore'):
-        *new, changed = corrected_xyz(*(points[n].astype(np.float64) for n in 'xyz'), d_elevation, corr.origin)
+        *new, changed = corrected_xyz(*(points[n].astype(np.float64) for n in 'xyz'), d_elevation, corr.origin,
+                                      corr.azimuth_cos, corr.azimuth_sin)
     for name, values in zip('xyz', new):
         np.copyto(points[name], values, where=changed, casting='same_kind')
     return int(np.count_nonzero(changed))
@@ -619,14 +653,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('input', help='ROS 1 .bag, or ROS 2 .mcap or .db3 file')
     parser.add_argument('output', nargs='?', help='file to write (must not exist)')
-    parser.add_argument('--config', required=True, help='YAML: {topic: {d_elevation_deg: value or {ring: value}, beam_origin_m: value}}')
+    parser.add_argument('--config', required=True, help='YAML: {topic: {d_elevation_deg: value or {ring: value}, d_azimuth_cos_deg: value, d_azimuth_sin_deg: value, beam_origin_m: value}}')
     parser.add_argument('--start', type=float, default=0.0, help='write only from this time on [s after the first message]')
     parser.add_argument('--duration', type=float, help='length of the time window to write [s]')
     parser.add_argument('--dry-run', action='store_true', help='report topics, message counts and estimated size; write nothing')
     args = parser.parse_args()
 
     with open(args.config) as f:
-        job = Job(yaml.safe_load(f), args.start, args.duration)
+        try:
+            job = Job(yaml.safe_load(f), args.start, args.duration)
+        except ValueError as error:
+            sys.exit(f'error: {error}')
     with open(args.input, 'rb') as f:
         kind, scan, copy = FORMATS.get(f.read(8), (None, None, None))
     if not kind:
