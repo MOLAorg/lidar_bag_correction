@@ -104,7 +104,16 @@ for config, sign in (({'d_azimuth_cos_deg': 1.0}, ((10, 0, 0, 1), (-10, 0, 0, 1)
         if abs(nx[0] - x - dx * shift) > 0.002 or abs(ny[0] - y - dy * shift) > 0.002:
             failures += 1
             print('FAIL sign', config, (x, y), (nx[0], ny[0]))
-# Refusals: big-endian data, float64 coordinates, per-ring table without a ring field.
+# Azimuth of points right above their beam origin: the encoder angle is undefined there, their own azimuth is not.
+angle = np.linspace(-math.pi, math.pi, 1000)
+radius = 0.02 + np.linspace(-1e-9, 1e-9, 1000)
+p = (radius * np.cos(angle), radius * np.sin(angle), np.full(1000, 5.0))
+terms = (0.0, 0.02, math.radians(0.3), math.radians(-0.2))
+cases += 1
+if np.abs(np.stack(corrected_xyz(*p, *terms)[:3]) - np.stack(expected_xyz(*p, *terms))).max() > 1e-6:
+    failures += 1
+    print('FAIL azimuth of points above the beam origin')
+# Refusals: big-endian data, float64 coordinates, per-ring table without a ring field, values that are not finite.
 store = get_typestore(Stores.ROS2_JAZZY)
 T = store.types
 def cloud(fields, bigendian=False):
@@ -115,6 +124,9 @@ def cloud(fields, bigendian=False):
 xyz32 = [('x', 0, 7), ('y', 4, 7), ('z', 8, 7)]
 for name, buf, config in (('big-endian', cloud(xyz32, True), {'d_elevation_deg': 0.1}), ('float64 xyz', cloud([('x', 0, 8), ('y', 8, 8), ('z', 16, 8)]), {'d_elevation_deg': 0.1}),
                           ('nothing to correct', cloud(xyz32), {'beam_origin_m': 0.02}), ('unknown key', cloud(xyz32), {'d_elevation_deg': 0.1, 'd_azimuth_deg': 0.1}),
+                          ('azimuth NaN', cloud(xyz32), {'d_elevation_deg': 0.1, 'd_azimuth_cos_deg': math.nan}), ('azimuth inf', cloud(xyz32), {'d_azimuth_sin_deg': math.inf}),
+                          ('elevation NaN', cloud(xyz32), {'d_elevation_deg': math.nan}), ('elevation NaN in a table', cloud(xyz32 + [('ring', 12, 2)]), {'d_elevation_deg': {0: math.nan}}),
+                          ('beam origin inf', cloud(xyz32), {'d_elevation_deg': 0.1, 'beam_origin_m': math.inf}),
                           ('table without ring', cloud(xyz32), {'d_elevation_deg': {0: 0.1}}), ('float ring', cloud(xyz32 + [('ring', 12, 7)]), {'d_elevation_deg': {0: 0.1}})):
     cases += 1
     try:

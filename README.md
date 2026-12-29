@@ -76,9 +76,8 @@ p' = o + rho * (cos(e + d) cos a, cos(e + d) sin a, sin(e + d))
 reported one, as in the filter. Range and azimuth do not change with it. A positive `d` raises far
 points.
 
-The azimuth term is not in the filter. With `az` the reported azimuth of the point (x forward, z up,
-counterclockwise positive; the encoder angle `th` when there is a beam origin), the point and its
-beam origin turn about the z axis by
+The azimuth term is not in the filter. With `az = atan2(y, x)` the reported azimuth of the point (x
+forward, z up, counterclockwise positive), the point and its beam origin turn about the z axis by
 
 ```
 d_azimuth_cos_deg * cos(az) + d_azimuth_sin_deg * sin(az)

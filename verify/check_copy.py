@@ -82,17 +82,17 @@ def check_cloud(a, b, entry, stats, cdr, raw_a, raw_b):
     pa = np.stack([rows_a[:, fields[c].offset:fields[c].offset + 4].copy().view('<f4')[:, 0] for c in 'xyz'], axis=1)
     pb = np.stack([rows_b[:, fields[c].offset:fields[c].offset + 4].copy().view('<f4')[:, 0] for c in 'xyz'], axis=1)
     value = entry.get('d_elevation_deg', 0.0)
-    azimuth_cos = math.radians(entry.get('d_azimuth_cos_deg', 0.0))
-    azimuth_sin = math.radians(entry.get('d_azimuth_sin_deg', 0.0))
+    azimuth_cos = math.radians(float(entry.get('d_azimuth_cos_deg', 0.0)))
+    azimuth_sin = math.radians(float(entry.get('d_azimuth_sin_deg', 0.0)))
     origin = float(entry.get('beam_origin_m', 0.0))
     ring = None
     if 'ring' in fields:
         f = fields['ring']
         ring = rows_a[:, f.offset:f.offset + np.dtype(NUMPY[f.datatype]).itemsize].copy().view(NUMPY[f.datatype])[:, 0].astype(np.int64)
     if isinstance(value, dict):
-        d = np.array([math.radians(value[r]) if r in value else np.nan for r in ring.tolist()])
+        d = np.array([math.radians(float(value[r])) if r in value else np.nan for r in ring.tolist()])
     else:
-        d = np.full(n, math.radians(value))
+        d = np.full(n, math.radians(float(value)))
     if azimuth_cos or azimuth_sin:  # it applies to all the rings, with or without a row
         d = np.where(np.isfinite(d), d, 0.0)
     p64 = pa.astype(np.float64)

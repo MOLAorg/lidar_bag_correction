@@ -39,6 +39,14 @@ RING_FORMATS = {2: 'u1', 4: '<u2'}  # PointField datatype: uint8, uint16
 CONFIG_KEYS = {'d_elevation_deg', 'd_azimuth_cos_deg', 'd_azimuth_sin_deg', 'beam_origin_m'}
 
 
+def finite(value):
+    """The number in the configuration, which must not be NaN nor infinite."""
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f'not a finite number in the configuration: {value}')
+    return number
+
+
 class Correction:
     """What to add to the reported angles of one topic [rad]. Elevation: one value, or a table indexed by ring.
     Azimuth: azimuth_cos * cos(azimuth) + azimuth_sin * sin(azimuth), the same for all the rings."""
@@ -47,22 +55,22 @@ class Correction:
         unknown = set(entry) - CONFIG_KEYS
         if unknown:
             raise ValueError(f'unknown keys in the configuration: {sorted(unknown)}')
-        self.azimuth_cos = math.radians(float(entry.get('d_azimuth_cos_deg', 0.0)))
-        self.azimuth_sin = math.radians(float(entry.get('d_azimuth_sin_deg', 0.0)))
+        self.azimuth_cos = math.radians(finite(entry.get('d_azimuth_cos_deg', 0.0)))
+        self.azimuth_sin = math.radians(finite(entry.get('d_azimuth_sin_deg', 0.0)))
         self.has_azimuth = self.azimuth_cos != 0 or self.azimuth_sin != 0
         if 'd_elevation_deg' not in entry and not self.has_azimuth:
             raise ValueError('nothing to correct: give d_elevation_deg, or an azimuth term')
         value = entry.get('d_elevation_deg', 0.0)
-        self.origin = float(entry.get('beam_origin_m', 0.0))
+        self.origin = finite(entry.get('beam_origin_m', 0.0))
         self.uniform = None
         self.table = None
         if isinstance(value, dict):
             # One spare element at the end, left as NaN: it stands for every ring beyond the table.
             self.table = np.full(max(value) + 2, np.nan)
             for ring, deg in value.items():
-                self.table[int(ring)] = math.radians(deg)
+                self.table[int(ring)] = math.radians(finite(deg))
         else:
-            self.uniform = math.radians(float(value))
+            self.uniform = math.radians(finite(value))
 
 
 def corrected_xyz(x, y, z, d_elevation, origin, azimuth_cos=0.0, azimuth_sin=0.0):
@@ -79,7 +87,8 @@ def corrected_xyz(x, y, z, d_elevation, origin, azimuth_cos=0.0, azimuth_sin=0.0
     has_azimuth = azimuth_cos != 0 or azimuth_sin != 0
     if has_azimuth:
         d_elevation = np.where(np.isfinite(d_elevation), d_elevation, 0.0)
-    az = np.arctan2(y, x)
+    reported_az = np.arctan2(y, x)
+    az = reported_az
     for _ in range(4 if origin else 0):  # fixed point for the encoder angle, as in the filter
         az = np.arctan2(y - origin * np.sin(az), x - origin * np.cos(az))
     ox = origin * np.cos(az)
@@ -96,7 +105,7 @@ def corrected_xyz(x, y, z, d_elevation, origin, azimuth_cos=0.0, azimuth_sin=0.0
     # is a beam origin, as the point then lies at the origin radius from it (the filter does move such points).
     changed &= (x != 0) | (y != 0) | (z != 0)
     if has_azimuth:
-        d_azimuth = azimuth_cos * np.cos(az) + azimuth_sin * np.sin(az)
+        d_azimuth = azimuth_cos * np.cos(reported_az) + azimuth_sin * np.sin(reported_az)
         a = a + d_azimuth
         ox = origin * np.cos(az + d_azimuth)
         oy = origin * np.sin(az + d_azimuth)
